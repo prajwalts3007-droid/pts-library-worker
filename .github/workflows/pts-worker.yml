@@ -1,0 +1,577 @@
+name: PTS Library Worker
+run-name: "PTS Worker [${{ inputs.correlation_id }}] (${{ inputs.job_id }}#${{ inputs.attempt_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      correlation_id:
+        description: 'Opaque correlation identifier'
+        required: true
+        type: string
+      job_id:
+        description: 'Job UUID'
+        required: true
+        type: string
+      attempt_id:
+        description: 'Attempt UUID'
+        required: true
+        type: string
+      generation:
+        description: 'Attempt generation'
+        required: true
+        type: string
+      control_url:
+        description: 'PTS Library HTTPS control endpoint'
+        required: true
+        type: string
+      grant_token:
+        description: 'Short-lived job/attempt/generation grant'
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Execute PTS worker pipeline
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          JOB_ID: ${{ inputs.job_id }}
+          ATTEMPT_ID: ${{ inputs.attempt_id }}
+          GENERATION: ${{ inputs.generation }}
+          CONTROL_URL: ${{ inputs.control_url }}
+          GRANT_TOKEN: ${{ inputs.grant_token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, zlib
+
+          CONTROL_URL = os.environ["CONTROL_URL"].rstrip("/")
+          JOB_ID = os.environ["JOB_ID"]
+          ATTEMPT_ID = os.environ["ATTEMPT_ID"]
+          GENERATION = int(os.environ["GENERATION"])
+          GRANT_TOKEN = os.environ["GRANT_TOKEN"]
+          _RAW_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip()
+          GITHUB_RUN_ID = int(_RAW_RUN_ID) if _RAW_RUN_ID.isdigit() else None
+          seq = 0
+
+          def report(stage, progress, eta=None, speed=None):
+              global seq
+              seq += 1
+              body = json.dumps({
+                  "jobId": JOB_ID,
+                  "attemptId": ATTEMPT_ID,
+                  "generation": GENERATION,
+                  "grantToken": GRANT_TOKEN,
+                  "githubRunId": GITHUB_RUN_ID,
+                  "seq": seq,
+                  "stage": stage,
+                  "progress": progress,
+                  "etaSeconds": eta,
+                  "speedLabel": speed,
+              }).encode()
+              req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/progress",
+                  data=body,
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception as e:
+                  print(f"report warning ({stage} {progress}%): {e}", file=sys.stderr)
+
+          def report_fail(msg):
+              body = json.dumps({
+                  "jobId": JOB_ID,
+                  "attemptId": ATTEMPT_ID,
+                  "generation": GENERATION,
+                  "grantToken": GRANT_TOKEN,
+                  "error": str(msg)[:500],
+              }).encode()
+              req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/fail",
+                  data=body,
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception as e:
+                  print(f"fail report error: {e}", file=sys.stderr)
+
+          def run_pipeline():
+              # 1. Report dependency installation progress and install packages
+              report("installing_deps", 10, None, "Connecting runner...")
+              report("installing_deps", 30, None, "Updating package index...")
+              subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
+              report("installing_deps", 60, None, "Installing ffmpeg & tools...")
+              subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "ffmpeg", "curl", "jq"], check=True)
+              report("installing_deps", 100, None, "Dependencies ready")
+
+              grant_req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/grant/exchange",
+                  data=json.dumps({
+                      "jobId": JOB_ID,
+                      "attemptId": ATTEMPT_ID,
+                      "generation": GENERATION,
+                      "grantToken": GRANT_TOKEN,
+                      "githubRunId": GITHUB_RUN_ID,
+                  }).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(grant_req, timeout=30) as resp:
+                  ct = resp.headers.get("Content-Type", "")
+                  raw = resp.read().decode("utf-8", errors="replace")
+                  if "json" not in ct.lower():
+                      raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
+                  grant = json.loads(raw)
+
+              src_url = grant["sourceUrl"]
+              src_kind = grant["sourceKind"]
+              selected_langs = [s.lower() for s in grant.get("selectedLanguages") or []]
+              in_file = "/tmp/input.bin"
+              out_file = "/tmp/output.mp4"
+
+              if src_kind == "zip_entry" and grant.get("zipEntry"):
+                  ze = grant["zipEntry"]
+                  report("zip_extraction", 0, None, "Connecting...")
+                  lho = int(ze["localHeaderOffset"])
+                  comp_size = int(ze["compressedSize"])
+                  method = int(ze["compressionMethod"])
+                  if comp_size <= 0:
+                      raise RuntimeError("ZIP entry has zero compressed bytes")
+                  if method not in (0, 8):
+                      raise RuntimeError(f"Unsupported ZIP compression method: {method}")
+                  head_req = urllib.request.Request(
+                      src_url,
+                      headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  with urllib.request.urlopen(head_req, timeout=30) as r:
+                      if getattr(r, "status", None) != 206:
+                          raise RuntimeError(f"Remote server ignored HTTP Range request (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
+                      lh = r.read(30)
+                  if len(lh) < 30 or lh[:4] != b"PK" + bytes([3, 4]):
+                      raise RuntimeError("Invalid ZIP local file header signature")
+                  fn_len, ex_len = struct.unpack("<HH", lh[26:30])
+                  data_start = lho + 30 + fn_len + ex_len
+                  data_end = data_start + comp_size - 1
+                  data_req = urllib.request.Request(
+                      src_url,
+                      headers={"Range": f"bytes={data_start}-{data_end}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  decomp = zlib.decompressobj(-zlib.MAX_WBITS) if method == 8 else None
+                  done_b = 0
+                  t0 = time.time()
+                  last_rep = t0
+                  last_spd = "—"
+                  with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
+                      if getattr(r, "status", None) != 206:
+                          raise RuntimeError(f"Remote server ignored HTTP Range request for entry stream (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
+                      while done_b < comp_size:
+                          chunk = r.read(min(262144, comp_size - done_b))
+                          if not chunk:
+                              break
+                          f.write(decomp.decompress(chunk) if decomp else chunk)
+                          done_b += len(chunk)
+                          now = time.time()
+                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
+                              dt = max(now - t0, 0.1)
+                              bps = done_b / dt
+                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                              last_spd = spd
+                              pct = min(99, round(done_b * 100 / max(comp_size, 1), 1))
+                              eta = int((comp_size - done_b) / bps) if comp_size > done_b and bps > 0 else None
+                              report("zip_extraction", pct, eta, spd)
+                              last_rep = now
+                      if decomp:
+                          f.write(decomp.flush())
+                  if done_b < comp_size:
+                      raise RuntimeError(f"Truncated ZIP entry byte-range stream ({done_b}/{comp_size} bytes)")
+                  report("zip_extraction", 100, 0, last_spd)
+                  time.sleep(0.5)
+              else:
+                  report("downloading", 0, None, "Connecting...")
+                  t0 = time.time()
+                  last_rep = t0
+                  done_b = 0
+                  last_spd = "—"
+                  req = urllib.request.Request(
+                      src_url,
+                      headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  with urllib.request.urlopen(req, timeout=300) as r, open(in_file, "wb") as f:
+                      total_b = int(r.headers.get("Content-Length") or 0)
+                      while True:
+                          chunk = r.read(262144)
+                          if not chunk:
+                              break
+                          f.write(chunk)
+                          done_b += len(chunk)
+                          now = time.time()
+                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
+                              dt = max(now - t0, 0.1)
+                              bps = done_b / dt
+                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                              last_spd = spd
+                              pct = min(99, round(done_b * 100 / total_b, 1)) if total_b > 0 else 0
+                              eta = int((total_b - done_b) / bps) if total_b > done_b and bps > 0 else None
+                              report("downloading", pct, eta, spd)
+                              last_rep = now
+                  report("downloading", 100, 0, last_spd)
+                  time.sleep(0.5)
+
+              report("analyzing", 20, None, "Probing streams...")
+              probe_raw = subprocess.check_output(
+                  ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", in_file]
+              )
+              probe = json.loads(probe_raw)
+              streams = probe.get("streams") or []
+              duration_us = max(1, int(float(probe.get("format", {}).get("duration") or 0) * 1_000_000))
+
+              video_idx = None
+              for s in streams:
+                  if s.get("codec_type") == "video" and not (s.get("disposition", {}).get("attached_pic")):
+                      video_idx = s["index"]
+                      break
+              if video_idx is None:
+                  raise RuntimeError("No main video stream found")
+
+              all_audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+              explicit_langs = [l for l in selected_langs if l and l != "*"]
+              keep_all_langs = ("*" in selected_langs) or (len(selected_langs) == 0)
+              audio_map = {}
+              ordered_langs = []
+              for s in streams:
+                  if s.get("codec_type") != "audio":
+                      continue
+                  lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
+                  br = int(s.get("bit_rate") or 0)
+                  if keep_all_langs or (lang in explicit_langs):
+                      if lang not in audio_map:
+                          ordered_langs.append(lang)
+                      prev = audio_map.get(lang)
+                      if not prev or br > prev[1]:
+                          audio_map[lang] = (s["index"], br)
+
+              target_langs = ordered_langs if keep_all_langs else explicit_langs
+              if len(explicit_langs) > 0:
+                  missing_langs = [l for l in explicit_langs if l not in audio_map]
+                  if missing_langs:
+                      raise RuntimeError(f"Selected audio language(s) not found in source: {', '.join(missing_langs)}")
+              cmd = [
+                  "ffmpeg", "-y", "-i", in_file,
+                  "-map", f"0:{video_idx}",
+                  "-c:v", "libx264", "-preset", "slow", "-crf", "26",
+                  "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
+              ]
+              out_a = 0
+              for lang in target_langs:
+                  if lang in audio_map:
+                      idx, br = audio_map[lang]
+                      target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
+                      cmd += [
+                          "-map", f"0:{idx}",
+                          f"-c:a:{out_a}", "aac",
+                          f"-ac:a:{out_a}", "2",
+                          f"-b:a:{out_a}", f"{target_kbps}k",
+                          f"-metadata:s:a:{out_a}", f"language={lang}",
+                      ]
+                      out_a += 1
+
+              if len(explicit_langs) > 0 and out_a == 0:
+                  raise RuntimeError("No matching audio tracks found for selected languages")
+              if keep_all_langs and len(all_audio_streams) > 0 and out_a == 0:
+                  raise RuntimeError("Audio streams were detected in source but none were mapped")
+
+              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_file]
+              report("encoding", 0, None, "Starting encoder...")
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              t_enc_start = time.time()
+              last_rep = t_enc_start
+              cur_us = 0
+              cur_speed = None
+              speed_mult = 0.0
+              for line in proc.stdout:
+                  line = line.strip()
+                  if line.startswith("out_time_us="):
+                      try: cur_us = int(line.split("=", 1)[1])
+                      except ValueError: pass
+                  elif line.startswith("speed="):
+                      cur_speed = line.split("=", 1)[1].strip()
+                      if cur_speed:
+                          s_clean = cur_speed.rstrip("x").strip()
+                          try: speed_mult = float(s_clean)
+                          except ValueError: speed_mult = 0.0
+                  elif line == "progress=continue" and time.time() - last_rep >= 1.5:
+                      pct = min(99, round(cur_us * 100 / duration_us, 1))
+                      rem_us = max(0, duration_us - cur_us)
+                      eta_sec = None
+                      if speed_mult > 0.05:
+                          eta_sec = int((rem_us / 1_000_000) / speed_mult)
+                      else:
+                          elapsed = max(time.time() - t_enc_start, 0.5)
+                          if cur_us > 0:
+                              eta_sec = int((rem_us * elapsed) / cur_us)
+                      if eta_sec is not None:
+                          eta_sec = max(0, min(86400, eta_sec))
+                      report("encoding", pct, eta_sec, cur_speed)
+                      last_rep = time.time()
+              rc = proc.wait()
+              if rc != 0:
+                  raise RuntimeError(proc.stderr.read()[-400:])
+              report("encoding", 100, 0, cur_speed)
+              report("verifying", 50, None, "Validating 540p publish gates...")
+
+              ver_raw = subprocess.check_output(
+                  ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_file]
+              )
+              ver = json.loads(ver_raw)
+              vs = [s for s in ver.get("streams", []) if s.get("codec_type") == "video"]
+              aus = [s for s in ver.get("streams", []) if s.get("codec_type") == "audio"]
+              subs = [s for s in ver.get("streams", []) if s.get("codec_type") == "subtitle"]
+              if len(vs) != 1 or vs[0].get("codec_name") != "h264" or int(vs[0].get("height") or 9999) > 540:
+                  raise RuntimeError("Publish gate verification failed: invalid video recipe")
+              if len(subs) > 0:
+                  raise RuntimeError("Publish gate verification failed: subtitles must be stripped")
+              if len(explicit_langs) > 0 and len(aus) == 0:
+                  raise RuntimeError("Publish gate verification failed: encoded output has zero audio tracks")
+              if keep_all_langs and len(all_audio_streams) > 0 and len(aus) == 0:
+                  raise RuntimeError("Publish gate verification failed: source audio tracks lost during encoding")
+              for a_s in aus:
+                  if a_s.get("codec_name") != "aac" or int(a_s.get("channels") or 0) != 2:
+                      raise RuntimeError("Publish gate verification failed: audio tracks must be AAC stereo")
+
+              h = hashlib.sha256()
+              total_out = os.path.getsize(out_file)
+              with open(out_file, "rb") as f:
+                  while True:
+                      blk = f.read(4194304)
+                      if not blk:
+                          break
+                      h.update(blk)
+              sha = h.hexdigest()
+
+              blomp_uploaded = False
+              blomp_slot = None
+              blomp_upload_id = None
+              blomp_check_req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/blomp/check",
+                  data=json.dumps({
+                      "jobId": JOB_ID,
+                      "attemptId": ATTEMPT_ID,
+                      "generation": GENERATION,
+                      "grantToken": GRANT_TOKEN,
+                      "totalBytes": total_out,
+                      "fileSha256": sha,
+                  }).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(blomp_check_req, timeout=30) as b_resp:
+                      b_raw = b_resp.read().decode("utf-8", errors="replace")
+                      blomp_decision = json.loads(b_raw)
+              except Exception as b_err:
+                  print(f"Blomp live check warning: {b_err}", file=sys.stderr)
+                  blomp_decision = {"shouldUpload": False}
+
+              if blomp_decision.get("shouldUpload"):
+                  blomp_slot = blomp_decision.get("blompSlot")
+                  report("uploading_blomp", 10, None, "Starting multipart Blomp upload...")
+                  try:
+                      start_req = urllib.request.Request(
+                          f"{CONTROL_URL}/api/worker/blomp/multipart/start",
+                          data=json.dumps({
+                              "jobId": JOB_ID,
+                              "attemptId": ATTEMPT_ID,
+                              "generation": GENERATION,
+                              "grantToken": GRANT_TOKEN,
+                              "totalBytes": total_out,
+                              "fileSha256": sha,
+                          }).encode(),
+                          headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(start_req, timeout=30) as s_resp:
+                          mp_session = json.loads(s_resp.read().decode("utf-8", errors="replace"))
+
+                      blomp_slot = mp_session.get("blompSlot", blomp_slot)
+                      blomp_upload_id = mp_session.get("uploadId")
+                      part_size = int(mp_session.get("partSizeBytes") or (16 * 1024 * 1024))
+                      completed_map = {
+                          int(p["partNumber"]): p
+                          for p in (mp_session.get("completedParts") or [])
+                      }
+                      total_parts = max(1, (total_out + part_size - 1) // part_size)
+                      parts_payload = []
+
+                      with open(out_file, "rb") as bf:
+                          for pnum in range(1, total_parts + 1):
+                              offset = (pnum - 1) * part_size
+                              chunk_len = min(part_size, max(0, total_out - offset))
+                              bf.seek(offset)
+                              part_bytes = bf.read(chunk_len)
+                              existing_part = completed_map.get(pnum)
+                              if existing_part and int(existing_part.get("sizeBytes") or 0) == len(part_bytes) and existing_part.get("etag"):
+                                  parts_payload.append({
+                                      "partNumber": pnum,
+                                      "etag": existing_part["etag"],
+                                      "sizeBytes": len(part_bytes),
+                                  })
+                              else:
+                                  part_etag = None
+                                  for attempt in range(3):
+                                      url_req = urllib.request.Request(
+                                          f"{CONTROL_URL}/api/worker/blomp/multipart/part-url",
+                                          data=json.dumps({
+                                              "jobId": JOB_ID,
+                                              "attemptId": ATTEMPT_ID,
+                                              "generation": GENERATION,
+                                              "grantToken": GRANT_TOKEN,
+                                              "uploadId": blomp_upload_id,
+                                              "partNumber": pnum,
+                                          }).encode(),
+                                          headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                                          method="POST",
+                                      )
+                                      try:
+                                          with urllib.request.urlopen(url_req, timeout=30) as u_resp:
+                                              signed_url = json.loads(u_resp.read().decode("utf-8", errors="replace"))["uploadUrl"]
+                                          put_req = urllib.request.Request(
+                                              signed_url,
+                                              data=part_bytes,
+                                              headers={"Content-Type": "application/octet-stream"},
+                                              method="PUT",
+                                          )
+                                          with urllib.request.urlopen(put_req, timeout=300) as p_resp:
+                                              part_etag = p_resp.headers.get("ETag") or p_resp.headers.get("etag")
+                                          if not part_etag:
+                                              raise RuntimeError(f"Missing ETag for Blomp part {pnum}")
+                                          ack_req = urllib.request.Request(
+                                              f"{CONTROL_URL}/api/worker/blomp/multipart/part-ack",
+                                              data=json.dumps({
+                                                  "jobId": JOB_ID,
+                                                  "attemptId": ATTEMPT_ID,
+                                                  "generation": GENERATION,
+                                                  "grantToken": GRANT_TOKEN,
+                                                  "uploadId": blomp_upload_id,
+                                                  "partNumber": pnum,
+                                                  "etag": part_etag,
+                                                  "sizeBytes": len(part_bytes),
+                                              }).encode(),
+                                              headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                                              method="POST",
+                                          )
+                                          with urllib.request.urlopen(ack_req, timeout=30):
+                                              pass
+                                          break
+                                      except Exception as pe:
+                                          if attempt == 2:
+                                              raise pe
+                                          time.sleep(2 ** attempt)
+                                  parts_payload.append({
+                                      "partNumber": pnum,
+                                      "etag": part_etag,
+                                      "sizeBytes": len(part_bytes),
+                                  })
+                              pct = min(95, round(pnum * 90 / total_parts, 1) + 5)
+                              report("uploading_blomp", pct, None, f"Uploaded part {pnum}/{total_parts}")
+
+                      comp_req = urllib.request.Request(
+                          f"{CONTROL_URL}/api/worker/blomp/multipart/complete",
+                          data=json.dumps({
+                              "jobId": JOB_ID,
+                              "attemptId": ATTEMPT_ID,
+                              "generation": GENERATION,
+                              "grantToken": GRANT_TOKEN,
+                              "uploadId": blomp_upload_id,
+                              "expectedSha256": sha,
+                              "totalBytes": total_out,
+                              "parts": parts_payload,
+                          }).encode(),
+                          headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(comp_req, timeout=300) as c_resp:
+                          comp_json = json.loads(c_resp.read().decode("utf-8", errors="replace"))
+                          if comp_json.get("verified") is True:
+                              blomp_uploaded = True
+                              report("uploading_blomp", 100, 0, "Verified on Blomp")
+                  except Exception as b_err:
+                      print(f"Blomp multipart warning: {str(b_err)[:300]}", file=sys.stderr)
+
+              report("transferring_vps", 0, None, "Preparing transfer...")
+              CHUNK_SIZE = 12 * 1024 * 1024  # 12 MB chunks stay safely below Cloud Run 32 MB limit
+              t_up = time.time()
+              sent_b = 0
+              with open(out_file, "rb") as f:
+                  offset = 0
+                  while offset < total_out:
+                      chunk = f.read(CHUNK_SIZE)
+                      if not chunk:
+                          break
+                      for attempt in range(3):
+                          c_req = urllib.request.Request(
+                              f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/chunk",
+                              data=chunk,
+                              headers={
+                                  "Content-Type": "application/octet-stream",
+                                  "User-Agent": "PTS-Worker/1.0",
+                                  "x-pts-grant": GRANT_TOKEN,
+                                  "x-pts-generation": str(GENERATION),
+                                  "x-pts-offset": str(offset),
+                                  "x-pts-total": str(total_out),
+                              },
+                              method="POST",
+                          )
+                          try:
+                              with urllib.request.urlopen(c_req, timeout=180) as resp:
+                                  if resp.status >= 400:
+                                      raise RuntimeError(f"Chunk upload rejected: HTTP {resp.status}")
+                              break
+                          except Exception as ce:
+                              if attempt == 2:
+                                  raise RuntimeError(f"VPS chunk upload failed at offset {offset}: {ce}")
+                              time.sleep(2 ** attempt)
+                      offset += len(chunk)
+                      sent_b = offset
+                      dt = max(time.time() - t_up, 0.1)
+                      bps = sent_b / dt
+                      spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                      pct = min(98, round(sent_b * 100 / max(total_out, 1), 1))
+                      eta = int((total_out - sent_b) / bps) if total_out > sent_b and bps > 0 else 0
+                      report("transferring_vps", pct, eta, spd)
+
+              commit_req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/commit",
+                  data=json.dumps({
+                      "grantToken": GRANT_TOKEN,
+                      "generation": GENERATION,
+                      "expectedSha256": sha,
+                      "totalBytes": total_out,
+                      "blompUploaded": blomp_uploaded,
+                      "blompSlot": blomp_slot,
+                      "blompUploadId": blomp_upload_id,
+                  }).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(commit_req, timeout=120) as resp:
+                  if resp.status >= 400:
+                      raise RuntimeError(f"VPS commit rejected: HTTP {resp.status}")
+              print("Completed job", JOB_ID)
+
+          try:
+              run_pipeline()
+          except Exception as exc:
+              report_fail(str(exc))
+              raise
+          PY
